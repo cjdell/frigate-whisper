@@ -1,0 +1,27 @@
+[package]
+name = "frigate-whisper"
+version = "0.1.0"
+edition = "2021"
+description = "VAD + whisper transcription of Frigate outdoor camera recordings (batch processor + web UI)"
+license = "MIT"
+
+[[bin]]
+name = "fw-transcribe"
+path = "src/bin/transcribe.rs"
+
+[[bin]]
+name = "fw-web"
+path = "src/bin/web.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+ureq = { version = "2", features = ["tls"] }
+fs2 = "0.4"
+glob = "0.3"
+wait-timeout = "0.2"
+signal-hook = "0.3"
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["fs"] }
