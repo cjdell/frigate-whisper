@@ -1,1 +1,0 @@
-/home/admin/frigate-whisper/target/debug/fw-web: /home/admin/frigate-whisper/assets/index.html /home/admin/frigate-whisper/src/bin/web.rs /home/admin/frigate-whisper/src/db.rs /home/admin/frigate-whisper/src/lib.rs

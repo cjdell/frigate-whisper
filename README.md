@@ -53,9 +53,20 @@ an upgrade from an older JSON-based version is seamless.
 ## Building
 
 ```console
-$ nix build .#default        # -> result/bin/fw-transcribe, result/bin/fw-web
-$ nix develop                # cargo build / cargo run locally
+$ nix build .#deps          # compile all third-party crates once (slow first time)
+$ nix build .#default       # -> result/bin/fw-transcribe, result/bin/fw-web
+                            #    (fast: reuses #deps, only rebuilds our crates)
+$ nix develop               # cargo build / cargo run locally
 ```
+
+The flake splits the build into two derivations via [crane]: `deps` compiles
+all third-party crates (cargo dependencies) from a dummy project containing
+only `Cargo.toml`/`Cargo.lock`, and `default` uses `cargoArtifacts = deps` so
+ordinary re-builds — e.g. editing `src/*.rs` — only recompile the two
+workspace binaries instead of the whole dependency tree. Only changes to
+`Cargo.toml`/`Cargo.lock` force a dependency recompile.
+
+[crane]: https://github.com/ipetkov/crane
 
 ## Configuration (environment variables)
 
