@@ -112,28 +112,37 @@ pub struct SnippetFilters {
 
 /// Build `WHERE ... ORDER BY datetime DESC` (no LIMIT/OFFSET here).
 /// Returns (sql_suffix, params in $1.. order).
-pub fn where_sql(f: &SnippetFilters) -> (String, Vec<String>) {
+/// A typed query parameter for the filter builder. tokio-postgres sends
+/// params in binary format and rejects values whose Rust type doesn't match
+/// the SQL cast (e.g. a `String` for `$1::boolean`), so we must keep the
+/// right Rust type per clause.
+pub enum PgParam {
+    Text(String),
+    Bool(bool),
+}
+
+pub fn where_sql(f: &SnippetFilters) -> (String, Vec<PgParam>) {
     let mut clauses: Vec<String> = Vec::new();
-    let mut params: Vec<String> = Vec::new();
+    let mut params: Vec<PgParam> = Vec::new();
     let mut n = 1usize;
 
     if let Some(cam) = &f.camera {
         if !cam.is_empty() {
-            params.push(cam.clone());
+            params.push(PgParam::Text(cam.clone()));
             clauses.push(format!("camera = ${n}::text"));
             n += 1;
         }
     }
     if let Some(q) = &f.q {
         if !q.is_empty() {
-            params.push(format!("%{}%", q.to_lowercase()));
+            params.push(PgParam::Text(format!("%{}%", q.to_lowercase())));
             clauses.push(format!("text ILIKE ${n}::text"));
             n += 1;
         }
     }
     if let Some(from) = &f.from {
         if !from.is_empty() {
-            params.push(format!("{from}T00:00:00+00:00"));
+            params.push(PgParam::Text(format!("{from}T00:00:00+00:00")));
             clauses.push(format!("datetime >= ${n}::text"));
             n += 1;
         }
@@ -141,18 +150,18 @@ pub fn where_sql(f: &SnippetFilters) -> (String, Vec<String>) {
     if let Some(to) = &f.to {
         if !to.is_empty() {
             let next = next_day(to);
-            params.push(format!("{next}T00:00:00+00:00"));
+            params.push(PgParam::Text(format!("{next}T00:00:00+00:00")));
             clauses.push(format!("datetime < ${n}::text"));
             n += 1;
         }
     }
     if f.pinned {
-        params.push("true".into());
+        params.push(PgParam::Bool(true));
         clauses.push(format!("pinned = ${n}::boolean"));
         n += 1;
     }
     if let Some(arch) = f.archived {
-        params.push(if arch { "true" } else { "false" }.into());
+        params.push(PgParam::Bool(arch));
         clauses.push(format!("archived = ${n}::boolean"));
         n += 1;
     }

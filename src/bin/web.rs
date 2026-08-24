@@ -96,7 +96,7 @@ async fn main() {
         .route("/api/snippets", get(api_snippets))
         .route("/api/status", get(api_status))
         .route("/api/run", post(api_run))
-        .route("/api/snippets/{id}/pin", post(api_pin))
+        .route("/api/snippets/:id/pin", post(api_pin))
         .route("/api/archive", post(api_archive))
         .route("/api/delete", post(api_delete))
         .nest_service("/media", ServeDir::new(state.state_dir.join("www")))
@@ -119,8 +119,12 @@ fn read_json(path: &Path) -> Value {
 /// the JSON changes, e.g. a legacy run finishing afterwards). Sync client is
 /// used because this runs once at startup before serving.
 fn migrate_sync(client: &mut postgres::Client, state_dir: &Path) -> Result<(), String> {
-    // RefCell lets the four closures share the client (they run sequentially)
-    let c = std::cell::RefCell::new(&mut *client);
+    // One transaction around the whole import: 20k+ row upserts otherwise
+    // cost 20k round trips (~1 min) instead of a couple of seconds.
+    let mut tx = client.transaction().map_err(|e| e.to_string())?;
+    let res = {
+        // RefCell lets the four closures share the transaction (they run sequentially)
+        let c = std::cell::RefCell::new(&mut tx);
     db::migrate_json(
         state_dir,
         |s: &Snippet| {
@@ -162,6 +166,14 @@ fn migrate_sync(client: &mut postgres::Client, state_dir: &Path) -> Result<(), S
                 .map_err(|e| e.to_string())
         },
     )
+    };
+    match res {
+        Ok(()) => tx.commit().map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = tx.rollback();
+            Err(e)
+        }
+    }
 }
 
 fn row_to_snippet(row: &tokio_postgres::Row) -> Snippet {
@@ -218,8 +230,13 @@ async fn api_snippets(
 
     // count
     let count_sql = format!("SELECT count(*) FROM snippets {where_sql}");
-    let p: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-        params.iter().map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+    let p: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+        .iter()
+        .map(|p| match p {
+            db::PgParam::Text(s) => s as &(dyn tokio_postgres::types::ToSql + Sync),
+            db::PgParam::Bool(b) => b as &(dyn tokio_postgres::types::ToSql + Sync),
+        })
+        .collect();
     let total: i64 = client
         .query_one(&count_sql, &p)
         .await
@@ -235,10 +252,15 @@ async fn api_snippets(
          ORDER BY datetime DESC LIMIT ${n}::int OFFSET ${}::int",
         n + 1
     );
-    let mut p2: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-        params.iter().map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
-    let limit_i = limit as i64;
-    let offset_i = offset as i64;
+    let mut p2: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+        .iter()
+        .map(|p| match p {
+            db::PgParam::Text(s) => s as &(dyn tokio_postgres::types::ToSql + Sync),
+            db::PgParam::Bool(b) => b as &(dyn tokio_postgres::types::ToSql + Sync),
+        })
+        .collect();
+    let limit_i = limit as i32;
+    let offset_i = offset as i32;
     p2.push(&limit_i);
     p2.push(&offset_i);
 

@@ -243,49 +243,61 @@ struct RunStats {
 
 // --------------------------------------------------------------- Postgres --
 fn migrate(client: &mut postgres::Client, cfg: &Config) -> Result<(), String> {
-    // RefCell lets the four closures share the client (they run sequentially)
-    let c = std::cell::RefCell::new(&mut *client);
-    db::migrate_json(
-        &cfg.state_dir,
-        |s: &Snippet| {
-            c.borrow_mut()
-                .execute(
-                    db::UPSERT_SNIPPET_SQL,
-                    &[
-                        &s.id, &s.camera, &s.datetime, &s.datetime_local,
-                        &s.start, &s.end, &s.duration, &s.text, &s.clip, &s.gif,
-                        &s.source, &s.processed_at, &s.clip_ok, &s.gif_ok,
-                    ],
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        },
-        |path, mtime, size, status, snips, error, at| {
-            c.borrow_mut()
-                .execute(
-                    db::UPSERT_PROCESSED_SQL,
-                    &[&path, &mtime, &size, &status, &snips, &error.unwrap_or(""), &at],
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        },
-        |k| {
-            c.borrow_mut()
-                .query_opt("SELECT value FROM meta WHERE key = $1::text", &[&k])
-                .map(|r| r.and_then(|row| row.get::<_, Option<String>>(0)))
-                .map_err(|e| e.to_string())
-        },
-        |k, v| {
-            c.borrow_mut()
-                .execute(
-                    "INSERT INTO meta (key, value) VALUES ($1::text, $2::text)
-                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    &[&k, &v],
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        },
-    )
+    // One transaction around the whole import: 20k+ row upserts otherwise
+    // cost 20k round trips (~1 min) instead of a couple of seconds.
+    let mut tx = client.transaction().map_err(|e| e.to_string())?;
+    let res = {
+        // RefCell lets the four closures share the transaction (they run sequentially)
+        let c = std::cell::RefCell::new(&mut tx);
+        db::migrate_json(
+            &cfg.state_dir,
+            |s: &Snippet| {
+                c.borrow_mut()
+                    .execute(
+                        db::UPSERT_SNIPPET_SQL,
+                        &[
+                            &s.id, &s.camera, &s.datetime, &s.datetime_local,
+                            &s.start, &s.end, &s.duration, &s.text, &s.clip, &s.gif,
+                            &s.source, &s.processed_at, &s.clip_ok, &s.gif_ok,
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            |path, mtime, size, status, snips, error, at| {
+                c.borrow_mut()
+                    .execute(
+                        db::UPSERT_PROCESSED_SQL,
+                        &[&path, &mtime, &size, &status, &snips, &error.unwrap_or(""), &at],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            |k| {
+                c.borrow_mut()
+                    .query_opt("SELECT value FROM meta WHERE key = $1::text", &[&k])
+                    .map(|r| r.and_then(|row| row.get::<_, Option<String>>(0)))
+                    .map_err(|e| e.to_string())
+            },
+            |k, v| {
+                c.borrow_mut()
+                    .execute(
+                        "INSERT INTO meta (key, value) VALUES ($1::text, $2::text)
+                         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        &[&k, &v],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        )
+    };
+    match res {
+        Ok(()) => tx.commit().map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = tx.rollback();
+            Err(e)
+        }
+    }
 }
 
 fn snippet_count(client: &mut postgres::Client) -> usize {
