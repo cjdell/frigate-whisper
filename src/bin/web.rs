@@ -72,13 +72,21 @@ async fn main() {
     let mgr = deadpool_postgres::Manager::new(pg_cfg, tokio_postgres::NoTls);
     let pool = Pool::builder(mgr).build().expect("failed to build pool");
 
-    // schema + one-time / catch-up import of legacy JSON state (sync
-    // connection, runs before the server starts serving)
+    // schema + one-time / catch-up import of legacy JSON state. The sync
+    // `postgres` client spins up its own tokio runtime, which is not allowed
+    // on a runtime thread; spawn_blocking moves it to the blocking pool where
+    // nested runtimes are fine. Runs before the server starts serving.
     {
-        let mut sclient = postgres::Client::connect(&db_url, postgres::NoTls)
-            .expect("connect postgres (migration)");
-        sclient.batch_execute(db::SCHEMA_SQL).expect("schema");
-        migrate_sync(&mut sclient, &state_dir).expect("migration");
+        let db_url = db_url.clone();
+        let state_dir = state_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut sclient = postgres::Client::connect(&db_url, postgres::NoTls)
+                .expect("connect postgres (migration)");
+            sclient.batch_execute(db::SCHEMA_SQL).expect("schema");
+            migrate_sync(&mut sclient, &state_dir).expect("migration");
+        })
+        .await
+        .expect("migration task panicked");
     }
 
     let state = Arc::new(AppState { state_dir, cameras, pool });
