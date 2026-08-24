@@ -34,6 +34,7 @@ pub struct Config {
     pub min_snippet: f64,        // drop tiny snippets (s)
     pub gif_max_seconds: f64,    // cap GIF length (s)
     pub reprocess: bool,         // ignore processed.json
+    pub write_every: usize,      // batch state (snippets/processed) writes every N files
     pub lock_path: PathBuf,
     pub debug: bool,
 }
@@ -86,6 +87,7 @@ impl Config {
             min_snippet: env_f64("FW_MIN_SNIPPET", 0.4),
             gif_max_seconds: env_f64("FW_GIF_MAX", 4.0),
             reprocess: env_str("FW_REPROCESS", "0") == "1",
+            write_every: env_usize("FW_WRITE_EVERY", 1),
             lock_path: PathBuf::from(env_str("FW_LOCK", "/run/frigate-whisper/transcribe.lock")),
             debug: env_str("FW_DEBUG", "0") == "1",
         }

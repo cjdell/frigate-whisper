@@ -138,6 +138,8 @@ fn run(cfg: &Config) -> i32 {
     log(&format!("{} candidate segment(s)", candidates.len()));
 
     let mut interrupted = false;
+    let mut since_write = 0usize;
+    let mut done = 0usize;
     for (path, mtime, size) in &candidates {
         if term.load(Ordering::Relaxed) {
             interrupted = true;
@@ -157,10 +159,26 @@ fn run(cfg: &Config) -> i32 {
                 p["error"] = json!(e.chars().take(300).collect::<String>());
             }
             let _ = write_json_atomic(&processed_path, &processed);
+            since_write = 0;
         }
-        snippets["updated_at"] = json!(now_iso());
-        let _ = write_json_atomic(&snippets_path, &snippets);
-        let _ = write_json_atomic(&processed_path, &processed);
+        done += 1;
+        since_write += 1;
+        if since_write >= cfg.write_every {
+            snippets["updated_at"] = json!(now_iso());
+            let _ = write_json_atomic(&snippets_path, &snippets);
+            let _ = write_json_atomic(&processed_path, &processed);
+            since_write = 0;
+            if done % 500 == 0 {
+                log(&format!(
+                    "progress: {done}/{} processed, audio={}, speech={}, snippets={}, errors={}",
+                    candidates.len(),
+                    stats.files_with_audio,
+                    stats.files_with_speech,
+                    stats.snippets_added,
+                    stats.errors
+                ));
+            }
+        }
     }
 
     // final state
