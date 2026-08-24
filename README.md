@@ -88,7 +88,7 @@ All options are read from the environment; nothing is baked into the binary.
 | `FW_MIN_SNIPPET` | `0.4` | drop snippets shorter than this (s) |
 | `FW_GIF_MAX` | `4.0` | cap GIF length (s) |
 | `FW_REPROCESS` | `0` | set `1` to ignore processed-file tracking |
-| `FW_LOCK` | `/run/frigate-whisper/transcribe.lock` | single-flight lock path |
+| `FW_LOCK` | `$FW_STATE_DIR/transcribe.lock` | single-flight lock path (state dir, not /run: /run is wiped when the oneshot unit stops) |
 | `FW_DEBUG` | `0` | extra logging |
 | `FW_LISTEN` *(fw-web)* | `127.0.0.1:8973` | bind address `host:port` |
 | `FW_SUDO` *(fw-web)* | `/run/wrappers/bin/sudo` | setuid sudo binary (NixOS). Override on non-NixOS. |

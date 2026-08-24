@@ -274,7 +274,10 @@ async function status() {
     const counts = j.counts || {};
     const chip = $("statusChip");
     if (st.running) {
-      chip.textContent = "⏳ transcribing…";
+      const prog = (st.files_processed != null && st.files_scanned) ?
+        " · " + Number(st.files_processed).toLocaleString() + "/" + Number(st.files_scanned).toLocaleString() + " files" : "";
+      const since = st.started ? " · since " + fmtWhen(st.started) : "";
+      chip.textContent = "⏳ transcribing…" + prog + since;
       chip.className = "chip run";
     } else if (st.finished) {
       const ok = st.message === "ok";

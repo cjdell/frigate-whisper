@@ -22,11 +22,13 @@ use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
 use deadpool_postgres::Pool;
+use fs2::FileExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
 use frigate_whisper::db::{self, Snippet, SnippetFilters};
+use frigate_whisper::write_json_atomic;
 
 struct AppState {
     state_dir: PathBuf,
@@ -274,18 +276,40 @@ async fn api_snippets(
 }
 
 async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut status = read_json(&state.state_dir.join("run.json"));
-    // tolerate a run.json left "running" by a hard-killed process
+    let run_path = state.state_dir.join("run.json");
+    let mut status = read_json(&run_path);
+
+    // Liveness: "running" is only real while the transcribe process holds the
+    // single-flight lock. The lock file lives in the state dir (a /run
+    // RuntimeDirectory is deleted whenever the oneshot unit stops, which would
+    // also hide any live run from us). If we can take the lock here, no
+    // transcribe process is alive, so a running=true marker is stale (e.g. a
+    // SIGKILLed run) - rewrite run.json so the UI clears immediately instead
+    // of waiting for a timeout.
     if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let stale = status
-            .get("started")
-            .and_then(|v| v.as_str())
-            .and_then(|s| frigate_whisper::parse_utc_epoch(s))
-            .map(|e| (frigate_whisper::now_epoch() - e) > 5400) // > 90 min
-            .unwrap_or(false);
-        if stale {
-            status["running"] = json!(false);
-            status["message"] = json!("previous run interrupted");
+        let lock_path = state.state_dir.join("transcribe.lock");
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+        {
+            if f.try_lock_exclusive().is_ok() {
+                // lock was free: no run is in progress, marker is stale
+                status["running"] = json!(false);
+                status["message"] = json!("previous run interrupted");
+                if !status["finished"].is_string() {
+                    status["finished"] = json!(frigate_whisper::now_iso());
+                }
+                if status["duration_sec"].is_null() {
+                    status["duration_sec"] = json!(0);
+                }
+                if status["files_processed"].is_null() {
+                    status["files_processed"] = json!(status["files_scanned"].as_u64().unwrap_or(0));
+                }
+                let _ = write_json_atomic(&run_path, &status);
+                // f drops here, releasing the probe lock
+            }
         }
     }
 

@@ -104,6 +104,24 @@ fn run(cfg: &Config) -> i32 {
         log(&format!("another transcription run is already active - exiting ({e})"));
         return 0;
     }
+    // We now hold the exclusive lock, so no other transcribe process is alive.
+    // If run.json still says running=true it was left by a hard-killed run
+    // (SIGKILL, power loss) - mark it interrupted so a stale "transcribing…"
+    // never survives until the next run starts.
+    if let Some(mut v) = std::fs::read_to_string(&run_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        if v.get("running").and_then(|x| x.as_bool()).unwrap_or(false) {
+            log("previous run left run.json at running=true - marking it interrupted");
+            v["running"] = json!(false);
+            v["message"] = json!("interrupted (previous run)");
+            if !v["finished"].is_string() {
+                v["finished"] = json!(now_iso());
+            }
+            let _ = write_json_atomic(&run_path, &v);
+        }
+    }
 
     // ---- signals: never leave run.json stuck at running=true ----
     let term = Arc::new(AtomicBool::new(false));
@@ -137,10 +155,16 @@ fn run(cfg: &Config) -> i32 {
     let t0 = Instant::now();
     let mut stats = RunStats::default();
 
+    let processed = load_processed(&mut client);
+    let candidates = list_candidates(cfg, &processed);
+    stats.files_scanned = candidates.len();
+    log(&format!("{} candidate segment(s)", candidates.len()));
+
     let running = json!({
         "running": true, "started": started, "finished": Value::Null,
         "model": cfg.model_name, "cameras": cfg.cameras,
-        "files_scanned": 0, "files_with_audio": 0, "files_with_speech": 0,
+        "files_scanned": candidates.len(), "files_processed": 0,
+        "files_with_audio": 0, "files_with_speech": 0,
         "snippets_added": 0, "snippets_total": total_before,
         "errors": 0, "message": "running",
     });
@@ -153,13 +177,9 @@ fn run(cfg: &Config) -> i32 {
         cfg.model_name, cfg.cameras, cfg.threads, cfg.max_files
     ));
 
-    let processed = load_processed(&mut client);
-    let candidates = list_candidates(cfg, &processed);
-    stats.files_scanned = candidates.len();
-    log(&format!("{} candidate segment(s)", candidates.len()));
-
     let mut interrupted = false;
     let mut done = 0usize;
+    let mut since_write = cfg.write_every; // write progress after the first file
     for (path, mtime, size) in &candidates {
         if term.load(Ordering::Relaxed) {
             interrupted = true;
@@ -180,6 +200,16 @@ fn run(cfg: &Config) -> i32 {
             );
         }
         done += 1;
+        since_write += 1;
+        if since_write >= cfg.write_every {
+            since_write = 0;
+            // live progress so the web UI shows a moving counter instead of a
+            // static "transcribing…" for the whole (possibly hours-long) run
+            write_run_progress(
+                &run_path, &started, cfg, &stats, done, candidates.len(),
+                snippet_count(&mut client),
+            );
+        }
         if done % 500 == 0 {
             log(&format!(
                 "progress: {done}/{} processed, audio={}, speech={}, snippets={}, errors={}",
@@ -239,6 +269,32 @@ struct RunStats {
     files_with_speech: usize,
     snippets_added: usize,
     errors: usize,
+}
+
+/// Rewrite run.json with live progress. Keeps the same field names as the
+/// initial/final states (plus `files_processed` = files handled so far), so
+/// the web UI can show a moving counter while a long run is in progress.
+fn write_run_progress(
+    run_path: &Path,
+    started: &str,
+    cfg: &Config,
+    stats: &RunStats,
+    done: usize,
+    total: usize,
+    snippets_total: usize,
+) {
+    let v = json!({
+        "running": true, "started": started, "finished": Value::Null,
+        "model": cfg.model_name, "cameras": cfg.cameras,
+        "files_scanned": total, "files_processed": done,
+        "files_with_audio": stats.files_with_audio,
+        "files_with_speech": stats.files_with_speech,
+        "snippets_added": stats.snippets_added,
+        "snippets_total": snippets_total,
+        "errors": stats.errors,
+        "message": format!("running ({done}/{total} files)"),
+    });
+    let _ = write_json_atomic(run_path, &v);
 }
 
 // --------------------------------------------------------------- Postgres --

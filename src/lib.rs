@@ -64,6 +64,16 @@ impl Config {
         let state_dir = PathBuf::from(env_str("FW_STATE_DIR", "/var/lib/frigate-whisper"));
         let model_name = env_str("FW_MODEL", "ggml-small.en.bin");
         let vad_model_name = "ggml-silero-v6.2.0.bin".to_string();
+        // Lock lives in the state dir, NOT /run: /run/frigate-whisper is the
+        // oneshot unit's RuntimeDirectory and is deleted whenever the unit
+        // stops (the flock then survives on the unlinked inode, but the path
+        // is gone - the web app can no longer probe it). A stable path lets
+        // fw-web decide "is a run really active?" via a non-blocking flock
+        // instead of guessing from timestamps.
+        let lock_path = match env_str("FW_LOCK", "") {
+            s if s.is_empty() => state_dir.join("transcribe.lock"),
+            s => PathBuf::from(s),
+        };
         Config {
             state_dir,
             // Frigate's standard container media dir; override with
@@ -93,7 +103,7 @@ impl Config {
             gif_max_seconds: env_f64("FW_GIF_MAX", 4.0),
             reprocess: env_str("FW_REPROCESS", "0") == "1",
             write_every: env_usize("FW_WRITE_EVERY", 1),
-            lock_path: PathBuf::from(env_str("FW_LOCK", "/run/frigate-whisper/transcribe.lock")),
+            lock_path,
             debug: env_str("FW_DEBUG", "0") == "1",
         }
     }
