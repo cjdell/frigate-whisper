@@ -1,0 +1,241 @@
+# frigate-whisper
+
+VAD + speech transcription of Frigate outdoor-camera audio, with a web UI.
+
+For every recording segment of the configured cameras, the **`fw-transcribe`**
+batch job:
+
+1. `ffprobe` — verify the segment has an audio track (recordings made before
+   audio was enabled in Frigate are video-only and are skipped, not failed)
+2. `ffmpeg` — extract a mono 16 kHz WAV
+3. silero VAD (`whisper-vad-speech-segments`) — locate speech segments
+4. merge close speech segments and pad with a small margin
+5. per speech segment:
+   - a playable clip mp4 (video + audio) for the web UI
+   - an animated GIF thumbnail generated from the clip's frames
+   - a `whisper-cli` transcription (best effort)
+6. upsert snippet records into `snippets.json` and mark the file as processed
+
+Transcription runs on **CPU only** (whisper.cpp); nothing leaves the server.
+Runs are incremental — only new/unchanged recordings are processed, deduped by
+file mtime+size, and single-flight locked so the timer and a manual "run now"
+never overlap.
+
+**`fw-web`** (axum) serves the snippet browser: date/time, best-effort text,
+GIF thumbnails, playable clips (HTTP Range supported), camera filter + text
+search, live run status, and a "Run transcription now" button that starts the
+batch job (via sudoers, see the integration example below).
+
+## Binaries
+
+| Binary | Purpose |
+|---|---|
+| `fw-transcribe` | the batch job (meant to run under systemd timer / cron) |
+| `fw-web` | HTTP server for the web UI and API |
+
+## Requirements
+
+- Frigate recordings with **audio enabled** (see [Enabling audio in
+  Frigate](#enabling-audio-in-frigate)).
+- `ffmpeg` / `ffprobe` and whisper.cpp binaries (`whisper-cli`,
+  `whisper-vad-speech-segments`) on `PATH`.
+- Network access on first run to download the whisper model
+  (`ggml-small.en.bin`) and the silero VAD model (`ggml-silero-v6.2.0.bin`)
+  from HuggingFace into the state dir.
+
+## Building
+
+```console
+$ nix build .#default        # -> result/bin/fw-transcribe, result/bin/fw-web
+$ nix develop                # cargo build / cargo run locally
+```
+
+## Configuration (environment variables)
+
+All options are read from the environment; nothing is baked into the binary.
+
+| Variable | Default | Description |
+|---|---|---|
+| `FW_STATE_DIR` | `/var/lib/frigate-whisper` | state + media output dir |
+| `FW_RECORDINGS_DIR` | `/media/frigate/recordings` | Frigate recordings root (Frigate container default; set to your actual mount) |
+| `FW_CAMERAS` | *(empty — required)* | space-separated camera names to transcribe (e.g. `front_door back_yard`) |
+| `FW_MODEL` | `ggml-small.en.bin` | whisper model file (downloaded into `$FW_STATE_DIR/models` if missing) |
+| `FW_THREADS` | `10` | whisper.cpp thread count |
+| `FW_MAX_FILES` | `90` | segments processed per run (newest first) |
+| `FW_MAX_RUN_SECONDS` | `1500` | run time budget |
+| `FW_FRESH_AGE` | `65` | skip segments younger than this (s) — avoids the in-progress file |
+| `FW_CLIP_PAD` | `0.35` | context seconds added around each speech segment |
+| `FW_MERGE_GAP` | `1.2` | speech segments closer than this (s) are merged |
+| `FW_MIN_SNIPPET` | `0.4` | drop snippets shorter than this (s) |
+| `FW_GIF_MAX` | `4.0` | cap GIF length (s) |
+| `FW_WRITE_EVERY` | `1` | batch `snippets.json`/`processed.json` writes every N files (raise for one-off backlog scans) |
+| `FW_REPROCESS` | `0` | set `1` to ignore `processed.json` |
+| `FW_LOCK` | `/run/frigate-whisper/transcribe.lock` | single-flight lock path |
+| `FW_DEBUG` | `0` | extra logging |
+| `FW_LISTEN` *(fw-web)* | `127.0.0.1:8973` | bind address `host:port` |
+| `FW_SUDO` *(fw-web)* | `/run/wrappers/bin/sudo` | setuid sudo binary (NixOS). Override on non-NixOS. |
+| `FW_SYSTEMCTL` *(fw-web)* | `/run/current-system/sw/bin/systemctl` | systemctl path. Override on non-NixOS. |
+
+The web app's "Run transcription now" spawns
+`sudo -n $FW_SYSTEMCTL start --no-block frigate-transcribe.service` — the
+systemd unit name `frigate-transcribe.service` must match your deployment (or
+change the code / provide a different trigger mechanism).
+
+## State layout (`$FW_STATE_DIR`)
+
+```
+models/       ggml whisper + silero VAD models (downloaded once)
+work/         temporary wav files
+www/clips/    playable clip mp4s          <- served at /media/clips/...
+www/gifs/     animated thumbnail GIFs     <- served at /media/gifs/...
+snippets.json snippet records (upserted by id)
+processed.json source file -> {mtime, size, status}
+run.json      current / last run status (polled by the web UI)
+```
+
+`www/` is 0755 so a web server running as another user can serve it, or proxy
+`/media/` through `fw-web` (which serves it with Range support).
+
+## Web app
+
+Routes served by `fw-web`:
+
+| Route | Description |
+|---|---|
+| `GET /` | UI (embedded `assets/index.html`) |
+| `GET /api/snippets?camera=&q=&limit=&offset=` | snippet list, newest first |
+| `GET /api/status` | last/current run + counts |
+| `POST /api/run` | trigger a batch run (sudoers-gated) |
+| `GET /media/*` | clips + gifs (Range supported) |
+
+## Enabling audio in Frigate
+
+Frigate's default record setup records video only. The recordings must carry an
+audio track for this tool to find anything. In your Frigate `config.yaml`:
+
+```yaml
+ffmpeg:
+  output_args:
+    record: preset-record-generic-audio-copy   # keeps audio in segments
+go2rtc:
+  streams:
+    front_door_record:
+      - "ffmpeg:front_door#video=h264#width=1280#height=720#bitrate=1000k#audio=aac#raw=-r 10"
+```
+
+(`#audio=aac` on each `*_record` restream; cameras whose RTSP source has no mic
+will simply produce no audio — add `#audio=aac` only where a mic exists.)
+
+Recordings created *before* audio was enabled are video-only and are skipped
+(recorded as `no_audio` in `processed.json`); only new segments will produce
+snippets.
+
+## NixOS integration example
+
+```nix
+# Use as a flake input:
+#   inputs.frigate-whisper.url = "path:/path/to/frigate-whisper";
+#   ... specialArgs = { inherit frigate-whisper; };
+{ pkgs, lib, frigate-whisper, ... }:
+let
+  fw = frigate-whisper.packages.${pkgs.system}.default;
+  transcribeCmd = pkgs.writeShellScriptBin "fw-transcribe" ''
+    export PATH=${lib.makeBinPath [ pkgs.ffmpeg-headless pkgs.whisper-cpp pkgs.coreutils pkgs.findutils ]}:$PATH
+    exec ${fw}/bin/fw-transcribe "$@"
+  '';
+  webCmd = pkgs.writeShellScriptBin "fw-web" ''
+    exec ${fw}/bin/fw-web "$@"
+  '';
+in {
+  users.users.frigate-whisper = { uid = 8972; group = "users"; isNormalUser = true; };
+
+  systemd.services.frigate-transcribe = {
+    description = "VAD + whisper transcription of Frigate camera recordings";
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      User = "frigate-whisper";
+      Group = "users";
+      ExecStart = "${transcribeCmd}/bin/fw-transcribe";
+      RuntimeDirectory = "frigate-whisper";
+      StateDirectory = "frigate-whisper";
+      StateDirectoryMode = "0750";
+      TimeoutStartSec = "0";        # long batch runs
+      Restart = "on-failure";
+      RestartSec = "2min";
+    };
+    environment = {
+      FW_STATE_DIR = "/var/lib/frigate-whisper";
+      FW_RECORDINGS_DIR = "/frigate-storage/recordings";   # your mount
+      FW_CAMERAS = "front_door back_yard";                 # your cameras
+      FW_MODEL = "ggml-small.en.bin";
+      FW_THREADS = "10";
+      FW_MAX_FILES = "90";
+      FW_MAX_RUN_SECONDS = "1500";
+    };
+  };
+
+  systemd.timers.frigate-transcribe = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      Unit = "frigate-transcribe.service";
+      OnCalendar = "*:0/30";
+      Persistent = true;
+      RandomizedDelaySec = "3min";
+    };
+  };
+
+  systemd.services.frigate-whisper-web = {
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      User = "frigate-whisper";
+      Group = "users";
+      ExecStart = "${webCmd}/bin/fw-web";
+      Restart = "always";
+      RestartSec = "5s";
+    };
+    environment = {
+      FW_STATE_DIR = "/var/lib/frigate-whisper";
+      FW_LISTEN = "127.0.0.1:8973";
+      FW_CAMERAS = "front_door back_yard";
+    };
+  };
+
+  # optional: nginx vhost, proxy /media/ through the app
+  services.nginx.virtualHosts."whisper.example.com" = {
+    forceSSL = true;
+    basicAuthFile = "/path/to/htpasswd";
+    locations."/" = { proxyPass = "http://127.0.0.1:8973"; };
+    locations."/media/" = { proxyPass = "http://127.0.0.1:8973"; };
+  };
+
+  # the web UI's "Run transcription now" button (exact-arg match required)
+  security.sudo.extraRules = [{
+    users = [ "frigate-whisper" ];
+    commands = [
+      { command = "/run/current-system/sw/bin/systemctl start --no-block frigate-transcribe.service"; options = [ "NOPASSWD" ]; }
+      { command = "/run/current-system/sw/bin/systemctl start frigate-transcribe.service"; options = [ "NOPASSWD" ]; }
+      { command = "/run/current-system/sw/bin/systemctl stop frigate-transcribe.service"; options = [ "NOPASSWD" ]; }
+    ];
+  }];
+}
+```
+
+Notes for integrators:
+
+- The state dir is `0750` owned by the service user — nginx's worker cannot
+  traverse it, so **proxy `/media/` through `fw-web`** rather than using an
+  nginx `alias` (or chmod the dirs / add the web user to the owning group).
+- A **one-off backlog scan** (e.g. after enabling audio, or to clear a large
+  history): run `fw-transcribe` with `FW_MAX_FILES` and `FW_MAX_RUN_SECONDS`
+  raised and `FW_WRITE_EVERY=100` to batch state writes (a full history of
+  video-only files is mostly ffprobe calls; batching avoids rewriting a growing
+  `processed.json` after every file).
+- SIGTERM/SIGINT are handled: `run.json` is never left stuck at
+  `running=true` (a watchdog force-cleans it after a grace period if a
+  subprocess is hung).
+
+## License
+
+MIT

@@ -64,8 +64,11 @@ impl Config {
         let vad_model_name = "ggml-silero-v6.2.0.bin".to_string();
         Config {
             state_dir,
-            recordings_dir: PathBuf::from(env_str("FW_RECORDINGS_DIR", "/frigate-storage/recordings")),
-            cameras: env_str("FW_CAMERAS", "front_door back_yard")
+            // Frigate's standard container media dir; override with
+            // FW_RECORDINGS_DIR if your recordings live elsewhere.
+            recordings_dir: PathBuf::from(env_str("FW_RECORDINGS_DIR", "/media/frigate/recordings")),
+            // no default cameras: a deploy must set FW_CAMERAS explicitly
+            cameras: env_str("FW_CAMERAS", "")
                 .split_whitespace()
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())

@@ -41,7 +41,7 @@ async fn main() {
     let state_dir = PathBuf::from(std::env::var("FW_STATE_DIR").unwrap_or_else(|_| "/var/lib/frigate-whisper".into()));
     let listen = std::env::var("FW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8973".into());
     let cameras: Vec<String> = std::env::var("FW_CAMERAS")
-        .unwrap_or_else(|_| "front_door back_yard".into())
+        .unwrap_or_default()
         .split_whitespace()
         .map(|s| s.to_string())
         .collect();

@@ -41,6 +41,10 @@ fn main() {
 }
 
 fn run(cfg: &Config) -> i32 {
+    if cfg.cameras.is_empty() {
+        log("FATAL: no cameras configured (set FW_CAMERAS, e.g. 'front_door back_yard')");
+        return 1;
+    }
     if let Err(e) = ensure_layout(cfg) {
         log(&format!("FATAL ensure_layout: {e}"));
         return 1;
