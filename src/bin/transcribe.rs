@@ -12,14 +12,16 @@
 //!      - ffmpeg: clip mp4 (video + audio) for playback in the web UI
 //!      - ffmpeg: animated GIF thumbnail generated from the clip frames
 //!      - whisper-cli: transcribe the segment (best effort)
-//!   6. upsert snippet records into snippets.json and mark the file as processed
+//!   6. upsert snippet records into Postgres and mark the file as processed
 //!
 //! Compute is CPU-only (whisper.cpp, threads configurable) - nothing leaves
 //! this server. Run as a systemd oneshot (timer + manual "force run" from the
 //! web UI).
 //!
-//! Config via FW_* env vars (see lib.rs Config::from_env).
+//! Config via FW_* env vars (see lib.rs Config::from_env); requires
+//! FW_DATABASE_URL (PostgreSQL).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +32,7 @@ use fs2::FileExt;
 use regex::Regex;
 use serde_json::{json, Value};
 
+use frigate_whisper::db::{self, Snippet};
 use frigate_whisper::{
     ensure_layout, ensure_models, format_utc, log, merge_segments, mtime_secs, now_iso,
     read_json, run_cmd, write_json_atomic, Config,
@@ -45,6 +48,13 @@ fn run(cfg: &Config) -> i32 {
         log("FATAL: no cameras configured (set FW_CAMERAS, e.g. 'front_door back_yard')");
         return 1;
     }
+    let db_url = match std::env::var("FW_DATABASE_URL") {
+        Ok(u) => u,
+        Err(_) => {
+            log("FATAL: FW_DATABASE_URL not set (postgres://user:pass@host:port/db)");
+            return 1;
+        }
+    };
     if let Err(e) = ensure_layout(cfg) {
         log(&format!("FATAL ensure_layout: {e}"));
         return 1;
@@ -54,18 +64,25 @@ fn run(cfg: &Config) -> i32 {
         return 1;
     }
 
-    let snippets_path = cfg.state_dir.join("snippets.json");
-    let processed_path = cfg.state_dir.join("processed.json");
-    let run_path = cfg.state_dir.join("run.json");
+    // ---- Postgres ----
+    let mut client = match postgres::Client::connect(&db_url, postgres::NoTls) {
+        Ok(c) => c,
+        Err(e) => {
+            log(&format!("FATAL connect Postgres: {e}"));
+            return 1;
+        }
+    };
+    if let Err(e) = client.batch_execute(db::SCHEMA_SQL) {
+        log(&format!("FATAL schema: {e}"));
+        return 1;
+    }
+    if let Err(e) = migrate(&mut client, cfg) {
+        log(&format!("FATAL migration: {e}"));
+        return 1;
+    }
+    let total_before = snippet_count(&mut client);
 
-    let mut snippets = read_json(&snippets_path);
-    if !snippets.get("snippets").is_some_and(|v| v.is_object()) {
-        snippets = json!({ "snippets": {} });
-    }
-    let mut processed = read_json(&processed_path);
-    if !processed.is_object() {
-        processed = json!({});
-    }
+    let run_path = cfg.state_dir.join("run.json");
 
     // single-flight lock
     if let Some(parent) = cfg.lock_path.parent() {
@@ -119,7 +136,6 @@ fn run(cfg: &Config) -> i32 {
     let started = now_iso();
     let t0 = Instant::now();
     let mut stats = RunStats::default();
-    let total_before = snippets["snippets"].as_object().map(|m| m.len()).unwrap_or(0);
 
     let running = json!({
         "running": true, "started": started, "finished": Value::Null,
@@ -137,12 +153,12 @@ fn run(cfg: &Config) -> i32 {
         cfg.model_name, cfg.cameras, cfg.threads, cfg.max_files
     ));
 
+    let processed = load_processed(&mut client);
     let candidates = list_candidates(cfg, &processed);
     stats.files_scanned = candidates.len();
     log(&format!("{} candidate segment(s)", candidates.len()));
 
     let mut interrupted = false;
-    let mut since_write = 0usize;
     let mut done = 0usize;
     for (path, mtime, size) in &candidates {
         if term.load(Ordering::Relaxed) {
@@ -154,34 +170,25 @@ fn run(cfg: &Config) -> i32 {
             log("run time budget reached - stopping");
             break;
         }
-        if let Err(e) = process_file(cfg, path, *mtime, *size, &mut snippets, &mut processed, &mut stats)
-        {
+        if let Err(e) = process_file(cfg, &mut client, path, *mtime, *size, &mut stats) {
             stats.errors += 1;
             log(&format!("ERROR processing {}: {e}", path.display()));
-            if let Some(p) = processed.get_mut(path.to_string_lossy().as_ref()) {
-                p["status"] = json!("error");
-                p["error"] = json!(e.chars().take(300).collect::<String>());
-            }
-            let _ = write_json_atomic(&processed_path, &processed);
-            since_write = 0;
+            let key = path.to_string_lossy();
+            let _ = client.execute(
+                db::UPSERT_PROCESSED_SQL,
+                &[&key.as_ref(), &mtime_secs(mtime), &(*size as i64), &"error", &0i64, &e.chars().take(300).collect::<String>(), &now_iso()],
+            );
         }
         done += 1;
-        since_write += 1;
-        if since_write >= cfg.write_every {
-            snippets["updated_at"] = json!(now_iso());
-            let _ = write_json_atomic(&snippets_path, &snippets);
-            let _ = write_json_atomic(&processed_path, &processed);
-            since_write = 0;
-            if done % 500 == 0 {
-                log(&format!(
-                    "progress: {done}/{} processed, audio={}, speech={}, snippets={}, errors={}",
-                    candidates.len(),
-                    stats.files_with_audio,
-                    stats.files_with_speech,
-                    stats.snippets_added,
-                    stats.errors
-                ));
-            }
+        if done % 500 == 0 {
+            log(&format!(
+                "progress: {done}/{} processed, audio={}, speech={}, snippets={}, errors={}",
+                candidates.len(),
+                stats.files_with_audio,
+                stats.files_with_speech,
+                stats.snippets_added,
+                stats.errors
+            ));
         }
     }
 
@@ -202,7 +209,7 @@ fn run(cfg: &Config) -> i32 {
         "files_with_speech": stats.files_with_speech,
         "snippets_added": stats.snippets_added,
         "errors": stats.errors,
-        "snippets_total": snippets["snippets"].as_object().map(|m| m.len()).unwrap_or(0),
+        "snippets_total": snippet_count(&mut client),
         "message": message,
     });
     let _ = write_json_atomic(&run_path, &final_state);
@@ -234,8 +241,91 @@ struct RunStats {
     errors: usize,
 }
 
+// --------------------------------------------------------------- Postgres --
+fn migrate(client: &mut postgres::Client, cfg: &Config) -> Result<(), String> {
+    // RefCell lets the four closures share the client (they run sequentially)
+    let c = std::cell::RefCell::new(&mut *client);
+    db::migrate_json(
+        &cfg.state_dir,
+        |s: &Snippet| {
+            c.borrow_mut()
+                .execute(
+                    db::UPSERT_SNIPPET_SQL,
+                    &[
+                        &s.id, &s.camera, &s.datetime, &s.datetime_local,
+                        &s.start, &s.end, &s.duration, &s.text, &s.clip, &s.gif,
+                        &s.source, &s.processed_at, &s.clip_ok, &s.gif_ok,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        |path, mtime, size, status, snips, error, at| {
+            c.borrow_mut()
+                .execute(
+                    db::UPSERT_PROCESSED_SQL,
+                    &[&path, &mtime, &size, &status, &snips, &error.unwrap_or(""), &at],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        |k| {
+            c.borrow_mut()
+                .query_opt("SELECT value FROM meta WHERE key = $1::text", &[&k])
+                .map(|r| r.and_then(|row| row.get::<_, Option<String>>(0)))
+                .map_err(|e| e.to_string())
+        },
+        |k, v| {
+            c.borrow_mut()
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ($1::text, $2::text)
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&k, &v],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+    )
+}
+
+fn snippet_count(client: &mut postgres::Client) -> usize {
+    client
+        .query_one("SELECT count(*) FROM snippets", &[])
+        .map(|r| r.get::<_, i64>(0) as usize)
+        .unwrap_or(0)
+}
+
+type ProcessedMap = HashMap<String, (f64, i64)>;
+
+fn load_processed(client: &mut postgres::Client) -> ProcessedMap {
+    let mut m = ProcessedMap::new();
+    if let Ok(rows) = client.query("SELECT path, mtime, size FROM processed", &[]) {
+        for row in rows {
+            if let Ok(path) = row.try_get::<_, String>(0) {
+                m.insert(path, (row.get::<_, f64>(1), row.get::<_, i64>(2)));
+            }
+        }
+    }
+    m
+}
+
+fn upsert_snippet(client: &mut postgres::Client, s: &Snippet) -> Result<(), String> {
+    client
+        .execute(
+            db::UPSERT_SNIPPET_SQL,
+            &[
+                &s.id, &s.camera, &s.datetime, &s.datetime_local,
+                &s.start, &s.end, &s.duration, &s.text, &s.clip, &s.gif,
+                &s.source, &s.processed_at, &s.clip_ok, &s.gif_ok,
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------ candidate scan
 /// Unprocessed recording segments (newest first).
-fn list_candidates(cfg: &Config, processed: &Value) -> Vec<(PathBuf, SystemTime, u64)> {
+fn list_candidates(cfg: &Config, processed: &ProcessedMap) -> Vec<(PathBuf, SystemTime, u64)> {
     let mut out: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
     for cam in &cfg.cameras {
         let pattern = format!("{}/*/*/{cam}/*.mp4", cfg.recordings_dir.display());
@@ -259,14 +349,8 @@ fn list_candidates(cfg: &Config, processed: &Value) -> Vec<(PathBuf, SystemTime,
             }
             let key = entry.to_string_lossy().into_owned();
             if !cfg.reprocess {
-                if let Some(p) = processed.get(&key) {
-                    let same_mtime = p
-                        .get("mtime")
-                        .and_then(|v| v.as_f64())
-                        .map(|v| (v - mtime_secs(&mtime)).abs() < 1e-3)
-                        .unwrap_or(false);
-                    let same_size = p.get("size").and_then(|v| v.as_u64()) == Some(meta.len());
-                    if same_mtime && same_size {
+                if let Some(&(pm, ps)) = processed.get(&key) {
+                    if (pm - mtime_secs(&mtime)).abs() < 1e-3 && ps == meta.len() as i64 {
                         continue; // already handled this exact file
                     }
                 }
@@ -280,14 +364,14 @@ fn list_candidates(cfg: &Config, processed: &Value) -> Vec<(PathBuf, SystemTime,
     out
 }
 
+// ---------------------------------------------------------------- processing
 /// Handle one segment file; upsert snippets for each speech segment found.
 fn process_file(
     cfg: &Config,
+    client: &mut postgres::Client,
     path: &Path,
     mtime: SystemTime,
     size: u64,
-    snippets: &mut Value,
-    processed: &mut Value,
     stats: &mut RunStats,
 ) -> Result<(), String> {
     let base = path
@@ -313,15 +397,18 @@ fn process_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let key = path.to_string_lossy().into_owned();
+    let mtime_f = mtime_secs(&mtime);
 
     log(&format!("== {date} {hour}:00 {base} {mmss}.mp4"));
 
     if !probe_has_audio(path) {
         log("   no audio track (pre-audio recording) - skipping");
-        processed[&key] = json!({
-            "mtime": mtime_secs(&mtime), "size": size,
-            "status": "no_audio", "processed_at": now_iso(),
-        });
+        client
+            .execute(
+                db::UPSERT_PROCESSED_SQL,
+                &[&key, &mtime_f, &(size as i64), &"no_audio", &0i64, &"", &now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
     stats.files_with_audio += 1;
@@ -336,10 +423,12 @@ fn process_file(
     merge_segments(&mut segs, cfg.merge_gap);
     log(&format!("   VAD: {} speech segment(s) in {duration:.1}s audio", segs.len()));
     if segs.is_empty() {
-        processed[&key] = json!({
-            "mtime": mtime_secs(&mtime), "size": size,
-            "status": "ok", "snippets": 0, "processed_at": now_iso(),
-        });
+        client
+            .execute(
+                db::UPSERT_PROCESSED_SQL,
+                &[&key, &mtime_f, &(size as i64), &"ok", &0i64, &"", &now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
     stats.files_with_speech += 1;
@@ -379,34 +468,40 @@ fn process_file(
         };
 
         let ts_utc = seg_epoch + (p as i64);
-        snippets["snippets"][sid.as_str()] = json!({
-            "id": sid,
-            "camera": base,
-            "datetime": format_utc(ts_utc),
-            "datetime_local": format_utc(ts_utc),
-            "start": (p * 100.0).round() / 100.0,
-            "end": (q * 100.0).round() / 100.0,
-            "duration": ((q - p) * 100.0).round() / 100.0,
-            "text": text,
-            "clip": format!("/media/clips/{sid}.mp4"),
-            "gif": format!("/media/gifs/{sid}.gif"),
-            "source": path.strip_prefix(&cfg.recordings_dir)
+        let sn = Snippet {
+            id: sid.clone(),
+            camera: base.clone(),
+            datetime: format_utc(ts_utc),
+            datetime_local: format_utc(ts_utc),
+            start: (p * 100.0).round() / 100.0,
+            end: (q * 100.0).round() / 100.0,
+            duration: ((q - p) * 100.0).round() / 100.0,
+            text,
+            clip: format!("/media/clips/{sid}.mp4"),
+            gif: format!("/media/gifs/{sid}.gif"),
+            source: path
+                .strip_prefix(&cfg.recordings_dir)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| key.clone()),
-            "processed_at": now_iso(),
-            "clip_ok": ok_clip,
-            "gif_ok": ok_gif,
-        });
+            processed_at: now_iso(),
+            clip_ok: ok_clip,
+            gif_ok: ok_gif,
+            pinned: false,
+            archived: false,
+        };
+        let t = sn.text.clone();
+        upsert_snippet(client, &sn)?;
         n_new += 1;
-        let t = snippets["snippets"][&sid]["text"].as_str().unwrap_or("").to_string();
         log(&format!("   + snippet {sid} [{p:.1}s-{q:.1}s] text={t:?}"));
     }
 
     stats.snippets_added += n_new;
-    processed[&key] = json!({
-        "mtime": mtime_secs(&mtime), "size": size,
-        "status": "ok", "snippets": n_new, "processed_at": now_iso(),
-    });
+    client
+        .execute(
+            db::UPSERT_PROCESSED_SQL,
+            &[&key, &mtime_f, &(size as i64), &"ok", &(n_new as i64), &"", &now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -603,7 +698,3 @@ fn transcribe_segment(cfg: &Config, wav: &Path, sid: &str) -> String {
         }
     }
 }
-
-// local helper: nothing to do here - kept empty for future expansion
-#[allow(dead_code)]
-fn _unused(_: &Config) {}

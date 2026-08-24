@@ -37,11 +37,18 @@ batch job (via sudoers, see the integration example below).
 
 - Frigate recordings with **audio enabled** (see [Enabling audio in
   Frigate](#enabling-audio-in-frigate)).
+- A **PostgreSQL** database (snippets + processed-file tracking live there).
+  Create it, e.g.: `CREATE USER frigate_whisper; CREATE DATABASE frigate_whisper OWNER frigate_whisper;`
+  and pass the URL via `FW_DATABASE_URL`.
 - `ffmpeg` / `ffprobe` and whisper.cpp binaries (`whisper-cli`,
   `whisper-vad-speech-segments`) on `PATH`.
 - Network access on first run to download the whisper model
   (`ggml-small.en.bin`) and the silero VAD model (`ggml-silero-v6.2.0.bin`)
   from HuggingFace into the state dir.
+
+On first start (and whenever a legacy `snippets.json` / `processed.json` is
+newer than the last import) the tool imports that JSON state into Postgres, so
+an upgrade from an older JSON-based version is seamless.
 
 ## Building
 
@@ -56,6 +63,7 @@ All options are read from the environment; nothing is baked into the binary.
 
 | Variable | Default | Description |
 |---|---|---|
+| `FW_DATABASE_URL` | *(required)* | PostgreSQL URL, e.g. `postgres://user:pass@127.0.0.1:5432/frigate_whisper?sslmode=disable` |
 | `FW_STATE_DIR` | `/var/lib/frigate-whisper` | state + media output dir |
 | `FW_RECORDINGS_DIR` | `/media/frigate/recordings` | Frigate recordings root (Frigate container default; set to your actual mount) |
 | `FW_CAMERAS` | *(empty — required)* | space-separated camera names to transcribe (e.g. `front_door back_yard`) |
@@ -68,8 +76,7 @@ All options are read from the environment; nothing is baked into the binary.
 | `FW_MERGE_GAP` | `1.2` | speech segments closer than this (s) are merged |
 | `FW_MIN_SNIPPET` | `0.4` | drop snippets shorter than this (s) |
 | `FW_GIF_MAX` | `4.0` | cap GIF length (s) |
-| `FW_WRITE_EVERY` | `1` | batch `snippets.json`/`processed.json` writes every N files (raise for one-off backlog scans) |
-| `FW_REPROCESS` | `0` | set `1` to ignore `processed.json` |
+| `FW_REPROCESS` | `0` | set `1` to ignore processed-file tracking |
 | `FW_LOCK` | `/run/frigate-whisper/transcribe.lock` | single-flight lock path |
 | `FW_DEBUG` | `0` | extra logging |
 | `FW_LISTEN` *(fw-web)* | `127.0.0.1:8973` | bind address `host:port` |
@@ -81,20 +88,34 @@ The web app's "Run transcription now" spawns
 systemd unit name `frigate-transcribe.service` must match your deployment (or
 change the code / provide a different trigger mechanism).
 
-## State layout (`$FW_STATE_DIR`)
+## State layout
+
+`$FW_STATE_DIR` holds media + run status; snippets and processed-file tracking
+live in PostgreSQL (table `snippets`, `processed`, `meta`):
 
 ```
 models/       ggml whisper + silero VAD models (downloaded once)
 work/         temporary wav files
 www/clips/    playable clip mp4s          <- served at /media/clips/...
 www/gifs/     animated thumbnail GIFs     <- served at /media/gifs/...
-snippets.json snippet records (upserted by id)
-processed.json source file -> {mtime, size, status}
 run.json      current / last run status (polled by the web UI)
 ```
 
 `www/` is 0755 so a web server running as another user can serve it, or proxy
 `/media/` through `fw-web` (which serves it with Range support).
+
+## Data management (large datasets)
+
+- Indexed PostgreSQL queries + `limit`/`offset` pagination handle large
+  histories (the old JSON store is replaced entirely).
+- Calendar filter: `from=`/`to=` (`YYYY-MM-DD`, UTC) narrow the list.
+- ⭐ **Pinning**: a snippet can be tagged important (`pinned`) — pinned items
+  are **never** touched by archive/delete, survive re-transcription upserts,
+  and can be filtered with `pinned=1`.
+- **Archive** (`POST /api/archive {older_than_days}`) hides old snippets from
+  the default view (pinned protected).
+- **Delete** (`POST /api/delete {older_than_days|ids}`) permanently removes
+  snippets and their clips/GIFs (pinned protected).
 
 ## Web app
 
@@ -103,9 +124,12 @@ Routes served by `fw-web`:
 | Route | Description |
 |---|---|
 | `GET /` | UI (embedded `assets/index.html`) |
-| `GET /api/snippets?camera=&q=&limit=&offset=` | snippet list, newest first |
-| `GET /api/status` | last/current run + counts |
+| `GET /api/snippets?camera=&q=&from=&to=&pinned=&archived=&limit=&offset=` | snippet list, newest first (indexed + paginated) |
+| `GET /api/status` | last/current run + counts (incl. pinned/archived) |
 | `POST /api/run` | trigger a batch run (sudoers-gated) |
+| `POST /api/snippets/{id}/pin` | toggle the ⭐ important tag |
+| `POST /api/archive` | `{"older_than_days": N}` archive (pinned protected) |
+| `POST /api/delete` | `{"older_than_days": N}` and/or `{"ids": [...]}` delete + media (pinned protected) |
 | `GET /media/*` | clips + gifs (Range supported) |
 
 ## Enabling audio in Frigate
@@ -169,6 +193,7 @@ in {
       FW_STATE_DIR = "/var/lib/frigate-whisper";
       FW_RECORDINGS_DIR = "/frigate-storage/recordings";   # your mount
       FW_CAMERAS = "front_door back_yard";                 # your cameras
+      FW_DATABASE_URL = "postgres://frigate_whisper:PASSWORD@127.0.0.1:5432/frigate_whisper?sslmode=disable";
       FW_MODEL = "ggml-small.en.bin";
       FW_THREADS = "10";
       FW_MAX_FILES = "90";
@@ -199,6 +224,7 @@ in {
       FW_STATE_DIR = "/var/lib/frigate-whisper";
       FW_LISTEN = "127.0.0.1:8973";
       FW_CAMERAS = "front_door back_yard";
+      FW_DATABASE_URL = "postgres://frigate_whisper:PASSWORD@127.0.0.1:5432/frigate_whisper?sslmode=disable";
     };
   };
 
@@ -224,14 +250,15 @@ in {
 
 Notes for integrators:
 
+- Create the database once: `CREATE USER frigate_whisper; CREATE DATABASE
+  frigate_whisper OWNER frigate_whisper;` (on NixOS you can add the db/user to
+  `services.postgresql.ensureDatabases`/`ensureUsers` instead).
 - The state dir is `0750` owned by the service user — nginx's worker cannot
   traverse it, so **proxy `/media/` through `fw-web`** rather than using an
   nginx `alias` (or chmod the dirs / add the web user to the owning group).
 - A **one-off backlog scan** (e.g. after enabling audio, or to clear a large
   history): run `fw-transcribe` with `FW_MAX_FILES` and `FW_MAX_RUN_SECONDS`
-  raised and `FW_WRITE_EVERY=100` to batch state writes (a full history of
-  video-only files is mostly ffprobe calls; batching avoids rewriting a growing
-  `processed.json` after every file).
+  raised — Postgres per-file writes are cheap, so no extra batching is needed.
 - SIGTERM/SIGINT are handled: `run.json` is never left stuck at
   `running=true` (a watchdog force-cleans it after a grace period if a
   subprocess is hung).

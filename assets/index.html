@@ -8,7 +8,7 @@
   :root {
     --bg: #101318; --panel: #181c24; --panel2: #1f2430; --border: #2a3140;
     --text: #dfe5ee; --muted: #8b94a7; --accent: #4cc38a; --accent2: #4c9fe8;
-    --warn: #e8b34c; --danger: #e05c5c;
+    --warn: #e8b34c; --danger: #e05c5c; --gold: #e8c44c;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -29,16 +29,25 @@
   button:hover { border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #0c1410; font-weight: 600; }
+  button.danger { border-color: var(--danger); color: var(--danger); }
   .filters { display: flex; gap: 10px; padding: 12px 22px; align-items: center;
              flex-wrap: wrap; background: var(--panel); border-bottom: 1px solid var(--border); }
   .filters input, .filters select { background: var(--panel2); color: var(--text);
              border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
-  .filters input { min-width: 240px; }
+  .filters label { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
   .filters .count { color: var(--muted); font-size: 12px; }
+  details.admin { background: var(--panel); border-bottom: 1px solid var(--border); padding: 8px 22px; }
+  details.admin summary { cursor: pointer; color: var(--muted); font-size: 13px; user-select: none; }
+  .admin .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .admin input { width: 70px; background: var(--panel2); color: var(--text);
+                 border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+  .admin .note { color: var(--muted); font-size: 12px; }
   #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
           gap: 14px; padding: 18px 22px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
           overflow: hidden; display: flex; flex-direction: column; }
+  .card.pinned { border-color: var(--gold); }
+  .card.archived { opacity: .55; }
   .thumb { position: relative; width: 100%; aspect-ratio: 16/9; background: #000;
            display: flex; align-items: center; justify-content: center; overflow: hidden; }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -51,13 +60,14 @@
   .when { font-size: 12px; color: var(--muted); }
   .text { font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; flex: 1; }
   .text.empty { color: var(--muted); font-style: italic; }
-  .foot { display: flex; justify-content: space-between; align-items: center; }
+  .foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
   .foot .play { color: var(--accent2); border-color: var(--accent2); }
+  .pin { font-size: 15px; padding: 4px 8px; }
+  .pin.on { color: var(--gold); border-color: var(--gold); }
   .empty-state { grid-column: 1 / -1; text-align: center; color: var(--muted);
                  padding: 60px 20px; border: 1px dashed var(--border); border-radius: 10px; }
   #more { margin: 0 auto 30px; display: block; }
   footer { color: var(--muted); font-size: 12px; padding: 10px 22px 26px; text-align: center; }
-  /* modal */
   #modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.85);
            z-index: 50; align-items: center; justify-content: center; }
   #modal.open { display: flex; }
@@ -87,8 +97,32 @@
 <div class="filters">
   <select id="camSel"><option value="">All cameras</option></select>
   <input id="qInput" type="search" placeholder="Search transcripts…" autocomplete="off">
+  <label>From <input type="date" id="fromInput"></label>
+  <label>To <input type="date" id="toInput"></label>
+  <button id="presetToday" class="small">Today</button>
+  <button id="preset7" class="small">7 days</button>
+  <button id="preset30" class="small">30 days</button>
+  <button id="presetAll" class="small">All</button>
+  <label><input type="checkbox" id="pinOnly"> ⭐ important only</label>
+  <label><input type="checkbox" id="archCk"> show archived</label>
   <span class="count" id="count">0 snippets</span>
 </div>
+
+<details class="admin">
+  <summary>🧹 Cleanup &amp; archive</summary>
+  <div class="row">
+    <span>Archive older than</span><input type="number" id="archDays" value="30" min="1">
+    <span>days</span>
+    <button id="archiveBtn">Archive (pinned protected)</button>
+    <span class="note">hides old snippets from the main list; ⭐ pinned items are never touched</span>
+  </div>
+  <div class="row">
+    <span>Delete older than</span><input type="number" id="delDays" value="30" min="1">
+    <span>days</span>
+    <button id="delBtn" class="danger">Delete forever + media (pinned protected)</button>
+    <span class="note">permanently removes transcripts and their clips/GIFs</span>
+  </div>
+</details>
 
 <div id="grid"></div>
 <button id="more" style="display:none">Load more</button>
@@ -108,8 +142,8 @@
 <script>
 "use strict";
 const LIMIT = 60;
-let state = { snippets: [], total: 0, offset: 0, q: "", camera: "",
-              running: false, runKey: "", cameras: [] };
+let state = { snippets: [], total: 0, offset: 0, q: "", camera: "", from: "", to: "",
+              pinnedOnly: false, archived: false, running: false, runKey: "", cameras: [] };
 
 const $ = id => document.getElementById(id);
 const grid = $("grid"), countEl = $("count"), camSel = $("camSel");
@@ -130,7 +164,7 @@ function esc(s) {
 
 function snippetCard(s) {
   const card = document.createElement("div");
-  card.className = "card";
+  card.className = "card" + (s.pinned ? " pinned" : "") + (s.archived ? " archived" : "");
 
   const thumb = document.createElement("div");
   thumb.className = "thumb";
@@ -143,7 +177,7 @@ function snippetCard(s) {
 
   const badge = document.createElement("span");
   badge.className = "badge";
-  badge.textContent = s.camera;
+  badge.textContent = s.camera + (s.pinned ? " ⭐" : "");
   thumb.appendChild(badge);
 
   const dur = document.createElement("span");
@@ -168,10 +202,19 @@ function snippetCard(s) {
 
   const foot = document.createElement("div");
   foot.className = "foot";
+  const left = document.createElement("div");
+  left.style.display = "flex"; left.style.gap = "6px"; left.style.alignItems = "center";
+  const pin = document.createElement("button");
+  pin.className = "pin" + (s.pinned ? " on" : "");
+  pin.title = s.pinned ? "Important — never archived/deleted. Click to un-tag." : "Tag as important (never deleted)";
+  pin.textContent = s.pinned ? "★" : "☆";
+  pin.onclick = () => togglePin(s);
+  left.appendChild(pin);
   const src = document.createElement("span");
   src.className = "when";
   src.textContent = s.source || "";
-  foot.appendChild(src);
+  left.appendChild(src);
+  foot.appendChild(left);
   const btn = document.createElement("button");
   btn.className = "play";
   btn.textContent = "▶ Play";
@@ -188,9 +231,7 @@ function render(append) {
   countEl.textContent = state.total + " snippet" + (state.total === 1 ? "" : "s");
   $("more").style.display = state.offset < state.total ? "block" : "none";
   if (!state.snippets.length && !append) {
-    grid.innerHTML = '<div class="empty-state">No snippets yet. ' +
-      'Transcription runs automatically every 30 min; use “Run transcription now” ' +
-      'to force one (new recordings only). Older recordings predate audio capture.</div>';
+    grid.innerHTML = '<div class="empty-state">No snippets match.</div>';
   }
 }
 
@@ -198,12 +239,31 @@ async function load(append) {
   const params = new URLSearchParams({ limit: LIMIT, offset: append ? state.offset : 0 });
   if (state.q) params.set("q", state.q);
   if (state.camera) params.set("camera", state.camera);
+  if (state.from) params.set("from", state.from);
+  if (state.to) params.set("to", state.to);
+  if (state.pinnedOnly) params.set("pinned", "1");
+  if (state.archived) params.set("archived", "all");
   const r = await fetch("/api/snippets?" + params);
   const j = await r.json();
   state.total = j.total;
   state.offset = j.offset + j.snippets.length;
   state.snippets = append ? state.snippets.concat(j.snippets) : j.snippets;
   render(append);
+}
+
+async function togglePin(s) {
+  try {
+    const r = await fetch("/api/snippets/" + encodeURIComponent(s.id) + "/pin", { method: "POST" });
+    const j = await r.json();
+    if (j.pinned !== undefined) {
+      s.pinned = j.pinned;
+      // refresh in place
+      const idx = state.snippets.indexOf(s);
+      if (idx >= 0) state.snippets[idx] = s;
+      load(false);
+      toast(s.pinned ? "⭐ marked as important — it will never be archived/deleted" : "⭐ removed");
+    }
+  } catch (e) { toast("pin failed"); }
 }
 
 async function status() {
@@ -229,8 +289,9 @@ async function status() {
     $("runBtn").textContent = st.running ? "Transcribing…" : "▶ Run transcription now";
     $("footer").textContent =
       "model: " + (st.model || "?") + " · cameras: " + (counts.cameras || []).join(", ") +
-      " · snippets: " + (counts.snippets || 0) +
-      " · segments processed: " + (counts.processed || 0) +
+      " · snippets: " + (counts.total ?? 0) +
+      " (⭐ important: " + (counts.pinned ?? 0) + ", archived: " + (counts.archived ?? 0) + ")" +
+      " · segments processed: " + (counts.processed ?? 0) +
       " · local compute only (whisper.cpp)";
     if (camSel.options.length <= 1 && counts.cameras && counts.cameras.length) {
       for (const c of counts.cameras) {
@@ -239,7 +300,6 @@ async function status() {
         camSel.appendChild(o);
       }
     }
-    // refresh list when a run finishes (key = started timestamp)
     const key = (st.started || "") + "|" + st.running;
     if (state.runKey && state.runKey !== key && !st.running) load(false);
     state.runKey = key;
@@ -251,7 +311,7 @@ function play(s) {
   v.src = s.clip;
   $("modal").classList.add("open");
   $("modalMeta").innerHTML =
-    "<span><b>" + esc(s.camera) + "</b> · " + esc(fmtWhen(s.datetime_local || s.datetime)) +
+    "<span><b>" + esc(s.camera) + (s.pinned ? " ⭐" : "") + "</b> · " + esc(fmtWhen(s.datetime_local || s.datetime)) +
     " · " + s.duration.toFixed(1) + "s</span><span>" + esc(s.text || "") + "</span>";
   v.play().catch(() => {});
 }
@@ -260,7 +320,7 @@ function toast(msg) {
   const t = $("toast");
   t.textContent = msg;
   t.classList.add("show");
-  setTimeout(() => t.classList.remove("show"), 3000);
+  setTimeout(() => t.classList.remove("show"), 3500);
 }
 
 $("modalClose").onclick = () => {
@@ -281,13 +341,57 @@ $("runBtn").onclick = async () => {
   setTimeout(status, 2500);
 };
 
+function isoDaysAgo(n) {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return d.toISOString().slice(0, 10);
+}
+
+$("presetToday").onclick = () => { state.from = isoDaysAgo(0); state.to = isoDaysAgo(0); syncDates(); load(false); };
+$("preset7").onclick   = () => { state.from = isoDaysAgo(6); state.to = isoDaysAgo(0); syncDates(); load(false); };
+$("preset30").onclick  = () => { state.from = isoDaysAgo(29); state.to = isoDaysAgo(0); syncDates(); load(false); };
+$("presetAll").onclick = () => { state.from = ""; state.to = ""; syncDates(); load(false); };
+
+function syncDates() {
+  $("fromInput").value = state.from;
+  $("toInput").value = state.to;
+}
+
 let qTimer;
 $("qInput").addEventListener("input", () => {
   clearTimeout(qTimer);
   qTimer = setTimeout(() => { state.q = $("qInput").value.trim(); load(false); }, 350);
 });
 camSel.addEventListener("change", () => { state.camera = camSel.value; load(false); });
+$("fromInput").addEventListener("change", e => { state.from = e.target.value; load(false); });
+$("toInput").addEventListener("change", e => { state.to = e.target.value; load(false); });
+$("pinOnly").addEventListener("change", e => { state.pinnedOnly = e.target.checked; load(false); });
+$("archCk").addEventListener("change", e => { state.archived = e.target.checked; load(false); });
 $("more").onclick = () => load(true);
+
+$("archiveBtn").onclick = async () => {
+  const days = parseInt($("archDays").value || "30", 10);
+  if (!confirm("Archive transcripts older than " + days + " days? ⭐ important ones are kept.")) return;
+  try {
+    const r = await fetch("/api/archive", { method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ older_than_days: days }) });
+    const j = await r.json();
+    toast(j.ok ? "archived " + j.archived + " snippet(s)" : "failed: " + (j.error || r.status));
+    load(false); status();
+  } catch (e) { toast("archive failed"); }
+};
+
+$("delBtn").onclick = async () => {
+  const days = parseInt($("delDays").value || "30", 10);
+  if (!confirm("PERMANENTLY delete transcripts (and their clips/GIFs) older than " + days + " days? ⭐ important ones are kept. This cannot be undone.")) return;
+  try {
+    const r = await fetch("/api/delete", { method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ older_than_days: days }) });
+    const j = await r.json();
+    toast(j.ok ? "deleted " + j.deleted + " snippet(s)" : "failed: " + (j.error || r.status));
+    load(false); status();
+  } catch (e) { toast("delete failed"); }
+};
 
 load(false);
 status();

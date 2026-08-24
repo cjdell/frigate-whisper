@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+pub mod db;
+
 // --------------------------------------------------------------- config ----
 pub struct Config {
     pub state_dir: PathBuf,
@@ -112,6 +114,13 @@ pub fn now_iso() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format_utc(secs as i64)
+}
+
+pub fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Format a Unix epoch as `YYYY-MM-DDTHH:MM:SS+00:00` (UTC), using the
@@ -306,4 +315,20 @@ pub fn merge_segments(segs: &mut Vec<(f64, f64)>, gap: f64) {
 
 pub fn mtime_secs(t: &SystemTime) -> f64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Parse a UTC ISO datetime ("YYYY-MM-DDTHH:MM:SS[.fff](+00:00|Z)") to epoch
+/// seconds. Returns 0 on garbage.
+pub fn parse_utc_epoch(iso: &str) -> Option<i64> {
+    let iso = iso.strip_suffix('Z').unwrap_or(iso);
+    let iso = iso.strip_suffix("+00:00").unwrap_or(iso);
+    let (date, time) = iso.split_once('T')?;
+    let y = date.get(0..4)?.parse::<i64>().ok()?;
+    let mo = date.get(5..7)?.parse::<i64>().ok()?;
+    let d = date.get(8..10)?.parse::<i64>().ok()?;
+    let h = time.get(0..2)?.parse::<i64>().ok()?;
+    let mi = time.get(3..5)?.parse::<i64>().ok()?;
+    let se = time.get(6..8)?.parse::<i64>().ok()?;
+    let days = days_from_civil(y, mo, d);
+    Some(days * 86_400 + h * 3600 + mi * 60 + se)
 }
