@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS processed (
     mtime        DOUBLE PRECISION,
     size         BIGINT,
     status       TEXT,
-    snippets     INTEGER NOT NULL DEFAULT 0,
+    snippets     BIGINT NOT NULL DEFAULT 0,
     error        TEXT,
     processed_at TEXT
 );
@@ -71,7 +71,7 @@ ON CONFLICT (id) DO UPDATE SET
 
 pub const UPSERT_PROCESSED_SQL: &str = "
 INSERT INTO processed (path, mtime, size, status, snippets, error, processed_at)
-VALUES ($1::text, $2::double precision, $3::bigint, $4::text, $5::integer, $6::text, $7::text)
+VALUES ($1::text, $2::double precision, $3::bigint, $4::text, $5::bigint, $6::text, $7::text)
 ON CONFLICT (path) DO UPDATE SET
   mtime = EXCLUDED.mtime, size = EXCLUDED.size, status = EXCLUDED.status,
   snippets = EXCLUDED.snippets, error = EXCLUDED.error,
