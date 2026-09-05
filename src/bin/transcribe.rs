@@ -123,6 +123,31 @@ fn run(cfg: &Config) -> i32 {
         }
     }
 
+    // Bounded scratch: purge wav files stranded in work/ by earlier crashed or
+    // disk-full runs. The single-flight lock guarantees no other transcribe is
+    // writing here, so anything older than a few minutes is stale. Without this
+    // work/ grew ~5 GB/day until it filled the disk and took the whole service
+    // down for ~40 h (Sep 2026).
+    {
+      let work_dir = cfg.state_dir.join("work");
+      if let Ok(rd) = std::fs::read_dir(&work_dir) {
+        let now = std::time::SystemTime::now();
+        for e in rd.flatten() {
+          if let Ok(md) = e.metadata() {
+            if md.is_file() {
+              let age = now
+                .duration_since(md.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(f64::INFINITY);
+              if age > 300.0 {
+                let _ = std::fs::remove_file(e.path());
+              }
+            }
+          }
+        }
+      }
+    }
+
     // ---- signals: never leave run.json stuck at running=true ----
     let term = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&term));
@@ -199,6 +224,11 @@ fn run(cfg: &Config) -> i32 {
                 &[&key.as_ref(), &mtime_secs(mtime), &(*size as i64), &"error", &0i64, &e.chars().take(300).collect::<String>(), &now_iso()],
             );
         }
+        // Scratch wavs are only needed while one segment is being processed;
+        // remove them straight away (success AND error paths) so work/ stays
+        // bounded instead of accumulating ~5 GB/day. Anything stranded by a
+        // crash is purged at the start of the next run above.
+        let _ = std::fs::remove_file(segment_wav_path(cfg, path));
         done += 1;
         since_write += 1;
         if since_write >= cfg.write_every {
@@ -367,7 +397,13 @@ type ProcessedMap = HashMap<String, (f64, i64)>;
 
 fn load_processed(client: &mut postgres::Client) -> ProcessedMap {
     let mut m = ProcessedMap::new();
-    if let Ok(rows) = client.query("SELECT path, mtime, size FROM processed", &[]) {
+    // status='error' rows are NOT treated as done: an extraction failure (e.g.
+    // the disk filling up mid-run) must be retried on a later run, otherwise
+    // that recording is missed forever. They are re-upserted as 'ok' once they
+    // succeed.
+    if let Ok(rows) =
+        client.query("SELECT path, mtime, size FROM processed WHERE status <> 'error'", &[])
+    {
         for row in rows {
             if let Ok(path) = row.try_get::<_, String>(0) {
                 m.insert(path, (row.get::<_, f64>(1), row.get::<_, i64>(2)));
@@ -392,7 +428,13 @@ fn upsert_snippet(client: &mut postgres::Client, s: &Snippet) -> Result<(), Stri
 }
 
 // ------------------------------------------------------------ candidate scan
-/// Unprocessed recording segments (newest first).
+/// Unprocessed recording segments (oldest first).
+///
+/// Oldest-first matters after an outage: if the tool was down (or the disk
+/// full) for a while, the newest-first ordering used to consume only the most
+/// recent 500 files every run and *never* reached back into the missed
+/// backlog - leaving a permanent hole. Processing oldest-first drains any
+/// backlog as capacity allows, so no recording is ever skipped.
 fn list_candidates(cfg: &Config, processed: &ProcessedMap) -> Vec<(PathBuf, SystemTime, u64)> {
     let mut out: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
     for cam in &cfg.cameras {
@@ -426,10 +468,35 @@ fn list_candidates(cfg: &Config, processed: &ProcessedMap) -> Vec<(PathBuf, Syst
             out.push((entry, mtime, meta.len()));
         }
     }
-    // path descending == newest recording first (zero-padded paths)
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    // path ascending == oldest recording first (zero-padded paths)
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out.truncate(cfg.max_files);
     out
+}
+
+/// State-dir scratch wav for a segment: work/{camera}_{date}_{hour}_{MM.SS}.wav.
+fn segment_wav_path(cfg: &Config, path: &Path) -> PathBuf {
+    cfg.state_dir.join("work").join(format!(
+        "{}_{}_{}_{}.wav",
+        path.parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(), // camera
+        path.parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(), // date
+        path.parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(), // hour
+        path.file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(), // MM.SS
+    ))
 }
 
 // ---------------------------------------------------------------- processing
@@ -481,7 +548,7 @@ fn process_file(
     }
     stats.files_with_audio += 1;
 
-    let wav = cfg.state_dir.join("work").join(format!("{base}_{date}_{hour}_{mmss}.wav"));
+    let wav = segment_wav_path(cfg, path);
     if !extract_wav(path, &wav) {
         return Err("audio extraction failed".into());
     }
@@ -534,6 +601,8 @@ fn process_file(
             Ok((0, _, _)) => transcribe_segment(cfg, &seg_wav, &sid),
             _ => String::new(),
         };
+        // per-snippet wav no longer needed once transcribed
+        let _ = std::fs::remove_file(&seg_wav);
 
         let ts_utc = seg_epoch + (p as i64);
         let sn = Snippet {
